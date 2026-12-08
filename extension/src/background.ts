@@ -304,11 +304,13 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
   void init
     .then(async () => {
       if (message.type === "STATE") return state();
+      // Opening the popup warms up STUN, so the first code of the day is not made on a cold network path.
+      if (message.type === "WARMUP") { void peerRequest("WARMUP",{ice:Array.isArray(message.ice)?message.ice:undefined}).catch(()=>{}); return state(); }
       if (message.type === "UPDATE") return checkUpdate(!!message.force);
       if (message.type === "DOWNLOAD_UPDATE") return downloadUpdate();
       if (["CREATE","JOIN","ANSWER"].includes(message.type)) {
         if(message.type!=="ANSWER")await stop();
-        const next=await peerRequest(message.type,{name:message.name,code:message.code,server:typeof message.server==="string"?message.server:""});
+        const next=await peerRequest(message.type,{name:message.name,code:message.code,net:message.net&&typeof message.net==="object"?message.net:null,ice:Array.isArray(message.ice)?message.ice:undefined});
         acceptPeer(next);if(message.name)await chrome.storage.local.set({peerName:message.name});return state();
       }
       if (message.type === "FOLLOW") {

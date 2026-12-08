@@ -4,7 +4,7 @@ const name = z.string().trim().min(1).max(32).refine(s => !/[\p{C}]/u.test(s));
 export const participantSchema = z.object({ id: z.string().uuid(), name, status: z.enum(["ready", "buffering", "connecting", "error"]) });
 const playbackSchema = z.object({ videoId: z.string().nullable(), externalUrl: z.string().max(2048).url().nullable().optional(), mediaRevision: z.number().int().nonnegative(), position: z.number().finite().min(0).max(MAX_POSITION), playing: z.boolean(), rate: z.number().refine(n => [0.25,0.5,0.75,1,1.25,1.5,1.75,2].includes(n)), anchor: z.number().finite(), revision: z.number().int().nonnegative(), updatedBy: z.string().max(32).nullable() });
 export const wireSchema = z.discriminatedUnion("type", [
-  z.object({type:z.literal("hello"),person:participantSchema}),
+  z.object({type:z.literal("hello"),person:participantSchema,role:z.enum(["host","guest"]).optional()}),
   z.object({type:z.literal("status"),status:participantSchema.shape.status}),
   z.object({type:z.literal("command"),command:commandSchema}),
   z.object({type:z.literal("ack"),id:z.string().uuid(),error:z.string().max(300).optional()}),

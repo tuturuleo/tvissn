@@ -75,272 +75,122 @@ test('two offscreen peers exchange codes, commands and snapshots independently o
   await new Promise(r=>setTimeout(r,10));assert.equal(a.state.snapshot.playback.position,15);assert.equal(b.state.snapshot.playback.playing,true);
   await a.rpc('CLOSE');await new Promise(r=>setTimeout(r,10));assert.equal(b.state.connected,false);assert.equal(b.state.phase,'disconnected');assert.equal(b.state.diagnostics.reason,'channel-closed');assert.equal(b.state.diagnostics.everConnected,true);
   await assert.rejects(b.rpc('COMMAND',{command:{type:'pause',commandId:crypto.randomUUID(),mediaRevision:1}}));
-  // Relay mode: one short room code replaces the manual answer, and the server only ever sees ciphertext.
-  await a.rpc('CREATE',{name:'Alice',server:'relay.test'});
-  for(let i=0;i<50&&!a.state.invite;i++)await new Promise(r=>setTimeout(r,10));
-  assert.match(a.state.invite,/^tvissn-room:[A-Z0-9-]{14}@relay\.test$/);
-  const joined=b.rpc('JOIN',{name:'Bob',code:a.state.invite});
-  await joined;for(let i=0;i<50&&!(a.state.connected&&b.state.connected);i++)await new Promise(r=>setTimeout(r,10));
-  assert.equal(a.state.connected,true);assert.equal(b.state.connected,true);assert.equal(posted,2);
-  for(const t of topics.values())for(const l of t.list)assert.ok(!l.includes('tvissn-p2p')&&!l.includes('Alice'));
  }finally{for(const timer of timers)clearInterval(timer);await a.rpc('CLOSE');await b.rpc('CLOSE');}
 });
-test('relay stays subscribed after a rejected answer until a retry succeeds, hello arrives or the peer closes',async t=>{
- const {decodeRoom,seal}=await import('../extension/src/relay');
- const bundle=(await build({entryPoints:['extension/src/offscreen.ts'],bundle:true,format:'iife',write:false,platform:'browser'})).outputFiles[0].text;
- for(const scenario of ['relay','ANSWER','hello','CLOSE'])await t.test(scenario,async()=>{
-  class Channel {
-   label='tvissn-v1';readyState='connecting';bufferedAmount=0;
-   onopen:any;onmessage:any;onclose:any;onerror:any;
-   send(){}
-   close(){this.readyState='closed';}
-  }
-  let pc:PC;
-  class PC {
-   localDescription:any;remote:any;iceGatheringState='complete';connectionState='new';channel=new Channel();failNext=true;attempts=0;
-   constructor(){pc=this;}
-   createDataChannel(){return this.channel;}
-   async createOffer(){return {type:'offer',sdp:'local offer'};}
-   async setLocalDescription(d:any){this.localDescription=d;}
-   async setRemoteDescription(d:any){this.attempts++;if(this.failNext){this.failNext=false;throw new Error('answer rejected');}this.remote=d;}
-   close(){this.channel.close();this.connectionState='closed';}
-  }
-  let signal!:AbortSignal,push!:(message:string)=>void;
-  const fetch=async(url:string,init:any={})=>{
-   assert.equal(new URL(url).origin,'https://relay.test');
-   if(init.method==='POST')return new Response('{}');
-   signal=init.signal;
-   return new Response(new ReadableStream({start(c){
-    push=message=>c.enqueue(new TextEncoder().encode(JSON.stringify({id:crypto.randomUUID(),event:'message',message})+'\n'));
-    signal.addEventListener('abort',()=>c.close(),{once:true});
-   }}));
-  };
+
+// ---------- room mode through a fake in-memory Trystero ----------
+// The real ./trystero module is swapped for one that talks to a hub shared by every runtime in the test.
+const fakeSignal={name:'fake-trystero',setup(b:any){b.onResolve({filter:/[\\/]trystero$|^\.\/trystero$/},()=>({path:'fake-trystero',namespace:'fake'}));
+ b.onLoad({filter:/.*/,namespace:'fake'},()=>({contents:'export function joinSignalRoom(secret,net,on){return globalThis.__signal.join(secret,net,on);}',loader:'js'}));}};
+let roomBundle:Promise<string>|undefined;
+const getRoomBundle=()=>roomBundle??=build({entryPoints:['extension/src/offscreen.ts'],bundle:true,format:'iife',write:false,platform:'browser',plugins:[fakeSignal]}).then(r=>r.outputFiles[0].text);
+function makeHub(){
+ type Member={id:string,on:any,secret:string};
+ const rooms=new Map<string,Map<string,Member>>(),log:{secret:string,net:any}[]=[];
+ const later=(fn:()=>void)=>setTimeout(fn,1);
+ const hub={
+  log,
+  join(secret:string,net:any,on:any){
+   log.push({secret,net});
+   const members=rooms.get(secret)??new Map<string,Member>();rooms.set(secret,members);
+   const me={id:crypto.randomUUID(),on,secret};
+   for(const other of members.values())later(()=>{other.on.join(me.id);on.join(other.id);});
+   members.set(me.id,me);
+   return Promise.resolve({
+    send:(text:string,to:string)=>{const target=members.get(to);if(target)later(()=>target.on.message(text,me.id));},
+    relays:()=>({open:1,total:net.relays.length}),
+    leave:()=>{if(!members.delete(me.id))return;for(const other of members.values())later(()=>other.on.leave(me.id));},
+   });
+  },
+  // A network blip: every pair loses the WebRTC link and Trystero then reconnects it.
+  blip(){for(const members of rooms.values()){const list=[...members.values()];for(const a of list)for(const b of list)if(a!==b)a.on.leave(b.id);setTimeout(()=>{for(const a of list)for(const b of list)if(a!==b)a.on.join(b.id);},20);}},
+  error(code:string){for(const members of rooms.values())for(const m of members.values())m.on.error(code,'boom');},
+ };
+ return hub;
+}
+async function roomRuntimes(count:number){
+ const bundle=await getRoomBundle(),hub=makeHub(),timers:any[]=[];
+ class PC {constructor(){}createDataChannel(){return {};}async createOffer(){return {type:'offer',sdp:'x'};}async setLocalDescription(){}close(){}}
+ const runtime=()=>{
   let listener:any,last:any;
   const chrome={runtime:{id:'test',getURL:(p:string)=>'chrome-extension://test/'+p,onMessage:{addListener:(fn:any)=>{listener=fn;}},sendMessage:async(m:any)=>{last=m.state;}}};
-  runInNewContext(bundle,{chrome,RTCPeerConnection:PC,crypto,TextEncoder,TextDecoder,TextDecoderStream,ReadableStream,Response,Blob,CompressionStream,DecompressionStream,AbortController,queueMicrotask,fetch,btoa,atob,URL,console,setTimeout,clearTimeout,setInterval:()=>0,clearInterval});
-  const rpc=(type:string,data:any={})=>new Promise<any>((resolve,reject)=>listener({target:'peer',type,...data},{id:'test',url:'chrome-extension://test/background.js'},(r:any)=>r.ok?resolve(r.result):reject(Error(r.error))));
-  const waitFor=async(check:()=>boolean)=>{for(let i=0;i<50&&!check();i++)await new Promise(r=>setTimeout(r,10));assert.ok(check());};
-  try{
-   const offer=await rpc('CREATE',{name:'Alice',server:'relay.test'});
-   const room=decodeRoom(offer.invite),{pair,expires}=decodePairing(offer.code);
-   const answer=(sdp:string)=>encodePairing({v:1,kind:'answer',pair,expires,sdp});
-   await waitFor(()=>!!push);
-   push(await seal(room.secret,answer('rejected answer')));
-   await waitFor(()=>last.notice==='answer rejected');
-   assert.equal(last.phase,'offer');assert.equal(pc!.attempts,1);assert.equal(signal.aborted,false);
-   if(scenario==='relay'){
-    push(await seal(room.secret,answer('valid answer')));
-    await waitFor(()=>last.phase==='connecting');
-   }else if(scenario==='ANSWER')await rpc('ANSWER',{code:answer('valid answer')});
-   else if(scenario==='hello'){
-    pc!.channel.readyState='open';pc!.channel.onopen();
-    pc!.channel.onmessage({data:JSON.stringify({type:'hello',person:person('Bob')})});
-    assert.equal(last.phase,'connected');assert.equal(last.connected,true);
-   }else {await rpc('CLOSE');assert.equal(last.phase,'idle');}
-   if(scenario==='relay'||scenario==='ANSWER'){
-    assert.equal(last.phase,'connecting');assert.equal(pc!.attempts,2);assert.equal(pc!.remote.sdp,'valid answer');
-   }
-   assert.equal(signal.aborted,true);
-  }finally{await rpc('CLOSE');}
- });
-});
-test('room JOIN only updates the current unfinished attempt when answer publication settles',async t=>{
- const {newRoom,encodeRoom,seal,unseal}=await import('../extension/src/relay');
- const bundle=(await build({entryPoints:['extension/src/offscreen.ts'],bundle:true,format:'iife',write:false,platform:'browser'})).outputFiles[0].text;
- for(const scenario of ['success','CLOSE','CREATE','hello','hello failure','failure'])await t.test(scenario,async()=>{
-  class Channel {
-   label='tvissn-v1';readyState='open';bufferedAmount=0;
-   onopen:any;onmessage:any;onclose:any;onerror:any;
-   send(){}
-   close(){this.readyState='closed';}
-  }
-  let pc:PC;
-  class PC {
-   localDescription:any;iceGatheringState='complete';connectionState='new';ondatachannel:any;onconnectionstatechange:any;
-   constructor(){pc=this;}
-   createDataChannel(){return new Channel();}
-   async createOffer(){return {type:'offer',sdp:'new offer'};}
-   async createAnswer(){return {type:'answer',sdp:'local answer'};}
-   async setLocalDescription(d:any){this.localDescription=d;}
-   async setRemoteDescription(){}
-   close(){this.connectionState='closed';}
-  }
-  const room=newRoom('relay.test'),invite=encodeRoom(room);
-  const offer=encodePairing({v:1,kind:'offer',pair:crypto.randomUUID(),expires:Date.now()+60000,sdp:'remote offer'});
-  const sealed=await seal(room.secret,offer);
-  let resolvePost!:(r:Response)=>void,rejectPost!:(e:Error)=>void,started!:()=>void,body='';
-  const publication=new Promise<Response>((resolve,reject)=>{resolvePost=resolve;rejectPost=reject;});
-  const publishing=new Promise<void>(resolve=>{started=resolve;});
-  const fetch=async(url:string,init:any={})=>{
-   assert.equal(new URL(url).origin,'https://relay.test');
-   if(init.method==='POST'){body=init.body;started();return publication;}
-   return new Response(new ReadableStream({start(c){
-    c.enqueue(new TextEncoder().encode(JSON.stringify({id:'offer',event:'message',message:sealed})+'\n'));
-    init.signal.addEventListener('abort',()=>c.close(),{once:true});
-   }}));
-  };
-  let listener:any,last:any;
-  const chrome={runtime:{id:'test',getURL:(p:string)=>'chrome-extension://test/'+p,onMessage:{addListener:(fn:any)=>{listener=fn;}},sendMessage:async(m:any)=>{last=m.state;}}};
-  runInNewContext(bundle,{chrome,RTCPeerConnection:PC,crypto,TextEncoder,TextDecoder,TextDecoderStream,ReadableStream,Response,Blob,CompressionStream,DecompressionStream,AbortController,queueMicrotask,fetch,btoa,atob,URL,console,setTimeout,clearTimeout,setInterval:()=>0,clearInterval});
-  const rpc=(type:string,data:any={})=>new Promise<any>((resolve,reject)=>listener({target:'peer',type,...data},{id:'test',url:'chrome-extension://test/background.js'},(r:any)=>r.ok?resolve(r.result):reject(Error(r.error))));
-  const joining=rpc('JOIN',{name:'Bob',code:' '+invite+' '});
-  try{
-   await publishing;
-   const answer=last.code;
-   assert.equal(last.phase,'answer');assert.equal(decodePairing(answer,'answer').pair,decodePairing(offer).pair);
-   assert.equal(await unseal(room.secret,body),answer);
-   if(scenario==='CLOSE')await rpc('CLOSE');
-   if(scenario==='CREATE')await rpc('CREATE',{name:'New attempt'});
-   if(scenario.startsWith('hello')){
-    const ch=new Channel();pc!.ondatachannel({channel:ch});
-    ch.onmessage({data:JSON.stringify({type:'hello',person:person('Alice')})});
-    assert.equal(last.connected,true);assert.equal(last.code,'');assert.equal(last.invite,'');
-   }
-   const before=await rpc('STATE');
-   if(scenario.includes('failure'))rejectPost(new Error('publication failed'));else resolvePost(new Response('{}'));
-   const result=await joining;
-   assert.deepEqual(result,await rpc('STATE'));assert.deepEqual(last,result);
-   if(['CLOSE','CREATE','hello','hello failure'].includes(scenario)){
-    assert.deepEqual(result,before);
-    assert.equal(result.invite,'');
-    if(scenario==='CLOSE'){assert.equal(result.phase,'idle');assert.equal(result.code,'');}
-    if(scenario==='CREATE'){assert.equal(result.phase,'offer');assert.equal(result.person.name,'New attempt');assert.equal(decodePairing(result.code,'offer').sdp,'new offer');}
-   }else{
-    assert.equal(result.phase,'answer');assert.equal(result.code,answer);
-    if(scenario==='success'){assert.equal(result.invite,invite);assert.equal(result.notice,'');}
-    else {assert.equal(result.invite,'');assert.equal(result.diagnostics.relay,'publication failed');assert.match(result.notice,/publication failed.*Отправьте ответный код другу вручную/);}
-   }
-  }finally{resolvePost(new Response('{}'));await joining;await rpc('CLOSE');}
- });
-});
-test('CREATE with an invalid exchange server fails before any offer or RTCPeerConnection exists',async()=>{
- let made=0;
- class PC {constructor(){made++;}}
- const bundle=(await build({entryPoints:['extension/src/offscreen.ts'],bundle:true,format:'iife',write:false,platform:'browser'})).outputFiles[0].text;
- const timers:any[]=[];let listener:any;
- const chrome={runtime:{id:'test',getURL:(p:string)=>'chrome-extension://test/'+p,onMessage:{addListener:(fn:any)=>{listener=fn;}},sendMessage:async()=>{}}};
- runInNewContext(bundle,{chrome,RTCPeerConnection:PC,crypto,TextEncoder,TextDecoder,TextDecoderStream,ReadableStream,Response,Blob,CompressionStream,DecompressionStream,AbortController,queueMicrotask,fetch:async()=>{throw new Error('no network');},btoa,atob,URL,console,setTimeout,clearTimeout,setInterval:(fn:any,ms:number)=>{const t=setInterval(fn,ms);timers.push(t);return t;},clearInterval});
- const rpc=(type:string,data:any={})=>new Promise<any>(resolve=>listener({target:'peer',type,...data},{id:'test',url:'chrome-extension://test/background.js'},resolve));
+  runInNewContext(bundle,{chrome,RTCPeerConnection:PC,crypto,TextEncoder,TextDecoder,AbortController,queueMicrotask,btoa,atob,URL,console,WebSocket:{OPEN:1},setTimeout,clearTimeout,setInterval:(fn:any,ms:number)=>{const t=setInterval(fn,ms);timers.push(t);return t;},clearInterval,__signal:hub});
+  return {rpc:(type:string,data:any={})=>new Promise<any>((resolve,reject)=>listener({target:'peer',type,...data},{id:'test',url:'chrome-extension://test/background.js'},(r:any)=>r.ok?resolve(r.result):reject(Error(r.error)))),get state(){return last;}};
+ };
+ const list=Array.from({length:count},runtime);
+ return {hub,list,async dispose(){for(const t of timers)clearInterval(t);for(const r of list)await r.rpc('CLOSE').catch(()=>{});}};
+}
+const waitFor=async(check:()=>boolean,ms=1000)=>{for(let i=0;i<ms/10&&!check();i++)await new Promise(r=>setTimeout(r,10));assert.ok(check());};
+const NET={sig:'nostr',relays:['wss://relay.test'],ice:[{urls:'stun:stun.test:3478'}]};
+test('room code connects both sides automatically and carries the creator server settings',async()=>{
+ const {hub,list:[a,b],dispose}=await roomRuntimes(2);
  try{
-  for(const server of ['http://ntfy.sh','http://bad']){
-   const r=await rpc('CREATE',{name:'Alice',server});
-   assert.equal(r.ok,false);assert.match(r.error,/https:\/\/.*wss:\/\//);
-   const s=(await rpc('STATE')).result;
-   assert.equal(s.phase,'idle');assert.equal(s.code,'');assert.equal(s.invite,'');assert.equal(made,0);
-  }
- }finally{for(const timer of timers)clearInterval(timer);}
+  const created=await a.rpc('CREATE',{name:'Alice',net:NET});
+  assert.equal(created.phase,'waiting');assert.equal(created.code,'');
+  const {decodeRoom}=await import('../extension/src/net');
+  const room=decodeRoom(created.invite);assert.deepEqual(room.net,NET);
+  // The friend's own settings do not matter: the room code decides the servers.
+  await b.rpc('JOIN',{name:'Bob',code:' '+created.invite+' ',ice:[]});
+  await waitFor(()=>a.state?.connected&&b.state?.connected);
+  assert.deepEqual(hub.log.map(l=>l.secret),[room.secret,room.secret]);assert.equal(JSON.stringify(hub.log[1].net),JSON.stringify(NET));
+  assert.equal(a.state.invite,'');assert.equal(b.state.snapshot.participants.length,2);
+  await b.rpc('COMMAND',{command:{type:'loadExternal',commandId:crypto.randomUUID(),url:'https://example.com/watch'}});
+  await waitFor(()=>a.state.snapshot.playback.externalUrl==='https://example.com/watch');
+  assert.equal(a.state.diagnostics.relaysTotal,1);
+ }finally{await dispose();}
 });
-test('room codes round-trip, reject foreign servers and keep relay payloads encrypted',async()=>{
- const {newRoom,encodeRoom,decodeRoom,seal,unseal,normalizeServer}=await import('../extension/src/relay');
- const room=newRoom('ntfy.sh/');assert.equal(room.server,'https://ntfy.sh');
- assert.deepEqual(decodeRoom(encodeRoom(room).toLowerCase()),room);
- assert.throws(()=>normalizeServer('http://ntfy.sh'));assert.throws(()=>decodeRoom('tvissn-room:AAAA-0000-AAAA@ntfy.sh'));
- const code=encodePairing({v:1,kind:'offer',pair:crypto.randomUUID(),expires:Date.now()+60000,sdp:'v=0\r\n'.repeat(400)});
- const sealed=await seal(room.secret,code);assert.ok(!sealed.includes('tvissn')&&sealed.length<3900);
- assert.equal(await unseal(room.secret,sealed),code);assert.equal(await unseal(newRoom('ntfy.sh').secret,sealed),null);
+test('a dropped room link reconnects without new codes and keeps the shared state',async()=>{
+ const {hub,list:[a,b],dispose}=await roomRuntimes(2);
+ try{
+  const {invite}=await a.rpc('CREATE',{name:'Alice',net:NET});
+  await b.rpc('JOIN',{name:'Bob',code:invite});
+  await waitFor(()=>a.state?.connected&&b.state?.connected);
+  await a.rpc('COMMAND',{command:{type:'loadExternal',commandId:crypto.randomUUID(),url:'https://example.com/a'}});
+  hub.blip();
+  await waitFor(()=>a.state.phase==='reconnecting'||a.state.connected);
+  // The snapshot sent right before the drop may be lost; the host republishes it after the new hello.
+  await waitFor(()=>a.state.connected&&b.state.connected&&a.state.phase==='connected'&&b.state.snapshot?.playback.externalUrl==='https://example.com/a');assert.equal(a.state.notice,'');
+ }finally{await dispose();}
 });
-test('room secrets reject biased bytes and always round-trip',async()=>{
- const {newRoom,encodeRoom,decodeRoom}=await import('../extension/src/relay');
+test('a third visitor and a second guest never take over the room',async()=>{
+ const {list:[a,b,c],dispose}=await roomRuntimes(3);
+ try{
+  const {invite}=await a.rpc('CREATE',{name:'Alice',net:NET});
+  await b.rpc('JOIN',{name:'Bob',code:invite});
+  await waitFor(()=>a.state?.connected&&b.state?.connected);
+  await c.rpc('JOIN',{name:'Carol',code:invite});
+  await new Promise(r=>setTimeout(r,50));
+  assert.equal(c.state.connected,false);assert.equal(c.state.phase,'joining');
+  assert.equal(a.state.snapshot.participants.map((p:any)=>p.name).join(),'Alice,Bob');
+ }finally{await dispose();}
+});
+test('room errors become notices and invalid settings fail before anything starts',async()=>{
+ const {hub,list:[a],dispose}=await roomRuntimes(1);
+ try{
+  await assert.rejects(a.rpc('CREATE',{name:'Alice',net:{...NET,relays:['https://not-ws']}}),/wss:\/\//);
+  await assert.rejects(a.rpc('CREATE',{name:'Alice',net:{...NET,relays:[]}}),/хотя бы один/);
+  assert.equal(hub.log.length,0);assert.equal((await a.rpc('STATE')).phase,'idle');
+  await a.rpc('CREATE',{name:'Alice',net:NET});
+  hub.error('peer-connect-failed');await waitFor(()=>/попытка 1/.test(a.state.notice));
+  hub.error('relay-failed');await waitFor(()=>/Серверы сигналинга недоступны/.test(a.state.notice));
+  assert.equal(a.state.phase,'waiting');
+  await assert.rejects(a.rpc('JOIN',{name:'Bob',code:'tvissn-room:AAAA-BBBB-CCCC@broker.emqx.io'}),/старой версии/);
+ }finally{await dispose();}
+});
+test('room codes round-trip and secrets reject biased bytes',async()=>{
+ const {newSecret,encodeRoom,decodeRoom,defaultNet,parseIce,formatIce}=await import('../extension/src/net');
+ const net=defaultNet('mqtt'),room={secret:newSecret(),net};
+ assert.deepEqual(decodeRoom(encodeRoom(room)),room);
+ assert.deepEqual(decodeRoom(encodeRoom(room).replace(room.secret,room.secret.toLowerCase())),room);
+ assert.throws(()=>decodeRoom(encodeRoom(room).slice(0,-6)+'AAAAAA'));
+ assert.throws(()=>decodeRoom('tvissn-room:AAAA-0000-AAAA-AAAA@e30'));
+ const ice=parseIce('stun:a.test:3478\nturn:b.test:443?transport=tcp user pass');
+ assert.deepEqual(ice,[{urls:'stun:a.test:3478'},{urls:'turn:b.test:443?transport=tcp',username:'user',credential:'pass'}]);
+ assert.deepEqual(parseIce(formatIce(ice)),ice);assert.throws(()=>parseIce('http://bad'));
  const original=crypto.getRandomValues;let calls=0;
  try{
   (crypto as any).getRandomValues=<T extends ArrayBufferView>(a:T):T=>{(a as unknown as Uint8Array).fill(calls++?0:255);return a;};
-  assert.equal(newRoom('ntfy.sh').secret,'AAAA-AAAA-AAAA');assert.ok(calls>=2);
+  assert.equal(newSecret(),'AAAA-AAAA-AAAA-AAAA');assert.ok(calls>=2);
  }finally{(crypto as any).getRandomValues=original;}
- for(let i=0;i<1000;i++){const room=newRoom('ntfy.sh');assert.match(room.secret,/^[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}$/);assert.deepEqual(decodeRoom(encodeRoom(room)),room);}
-});
-test('MQTT relay keeps retained invitations, splits frames and delivers live answers',async()=>{
- const {newRoom,publish,subscribe,clear}=await import('../extension/src/relay');
- // Fake broker speaking MQTT 3.1.1 framing; every reply is delivered byte by byte to exercise reassembly.
- const retained=new Map<string,Uint8Array>(),subs=new Set<any>();
- const frame=(type:number,body:number[]|Uint8Array)=>{const out=[type],b=[...body];let n=b.length;do{let d=n%128;n=Math.floor(n/128);if(n)d|=128;out.push(d);}while(n);return new Uint8Array([...out,...b]);};
- class FakeSocket{static OPEN=1;readyState=0;binaryType='';onopen:any;onmessage:any;onclose:any;onerror:any;filter='';
-  constructor(public url:string,public proto:string){assert.equal(proto,'mqtt');setTimeout(()=>{this.readyState=1;this.onopen();},0);}
-  deliver(bytes:Uint8Array){for(const b of bytes)this.onmessage({data:new Uint8Array([b]).buffer});}
-  send(p:Uint8Array){const type=p[0]>>4;let i=1;while(p[i]&128)i++;const body=p.slice(i+1);
-   if(type===1)this.deliver(frame(0x20,[0,0]));
-   if(type===8){const len=(body[2]<<8)|body[3];this.filter=new TextDecoder().decode(body.slice(4,4+len)).replace('#','');subs.add(this);this.deliver(frame(0x90,[body[0],body[1],0]));
-    for(const [t,m] of retained)if(t.startsWith(this.filter))this.deliver(m);}
-   if(type===3){const len=(body[0]<<8)|body[1],topic=new TextDecoder().decode(body.slice(2,2+len));const fwd=frame(0x31,[...body.slice(0,2+len),...body.slice(4+len)]);if(body.length>4+len)retained.set(topic,fwd);else retained.delete(topic);
-    this.deliver(frame(0x40,[body[2+len],body[3+len]]));for(const s of subs)if(topic.startsWith(s.filter))s.deliver(frame(0x30,[...body.slice(0,2+len),...body.slice(4+len)]));}
-   if(type===14)this.close();}
-  close(){if(this.readyState===3)return;this.readyState=3;subs.delete(this);setTimeout(()=>this.onclose?.(),0);}
- }
- const original=(globalThis as any).WebSocket;(globalThis as any).WebSocket=FakeSocket;
- try{
-  const room=newRoom('wss://broker.test/mqtt'),abort=new AbortController(),got:string[]=[];
-  await publish(room,'invitation');
-  const done=new Promise<void>(resolve=>void subscribe(room,abort.signal,t=>{got.push(t);if(got.length===2)resolve();},e=>assert.fail(e.message)));
-  await new Promise(r=>setTimeout(r,20));await publish(room,'answer');await done;abort.abort();
-  assert.deepEqual(got,['invitation','answer']);
-  for(const m of retained.values())assert.ok(!new TextDecoder().decode(m).includes('invitation'));
-  // Clearing publishes an empty retained payload, which makes the broker forget the stored codes.
-  const other=newRoom('wss://broker.test/mqtt'),topics=[await publish(other,'offer'),await publish(other,'reply')] as string[];
-  assert.ok(topics.every(t=>retained.has(t)));
-  await clear(other,topics);
-  assert.ok(topics.every(t=>!retained.has(t)));
-  const late=new AbortController(),missed:string[]=[];
-  void subscribe(other,late.signal,t=>missed.push(t),e=>assert.fail(e.message));
-  await new Promise(r=>setTimeout(r,50));late.abort();
-  assert.deepEqual(missed,[]);
-  await clear(newRoom('ntfy.sh'),['tvissn/x/y']);
- }finally{(globalThis as any).WebSocket=original;}
-});
-test('MQTT subscribe closes the socket when SUBACK times out and never opens one when already aborted',async()=>{
- const {mqttSubscribe}=await import('../extension/src/mqtt');
- // Broker acknowledges CONNECT but silently ignores SUBSCRIBE.
- const sockets:any[]=[];
- const frame=(type:number,body:number[])=>new Uint8Array([type,body.length,...body]);
- class FakeSocket{static OPEN=1;readyState=0;binaryType='';onopen:any;onmessage:any;onclose:any;onerror:any;
-  constructor(public url:string,public proto:string){sockets.push(this);setTimeout(()=>{this.readyState=1;this.onopen();},0);}
-  deliver(bytes:Uint8Array){this.onmessage?.({data:bytes.slice().buffer});}
-  send(p:Uint8Array){if(p[0]>>4===1)this.deliver(frame(0x20,[0,0]));}
-  close(){if(this.readyState===3)return;this.readyState=3;setTimeout(()=>this.onclose?.(),0);}
- }
- const original=(globalThis as any).WebSocket;(globalThis as any).WebSocket=FakeSocket;
- try{
-  const got:string[]=[];
-  await assert.rejects(mqttSubscribe('wss://broker.test/mqtt','t/#',new AbortController().signal,t=>got.push(t),undefined,20),/не ответил/);
-  assert.equal(sockets.length,1);assert.equal(sockets[0].readyState,3);
-  const topic=[...new TextEncoder().encode('t/x')];
-  sockets[0].deliver(frame(0x30,[0,topic.length,...topic,...new TextEncoder().encode('late')]));
-  await new Promise(r=>setTimeout(r,10));assert.equal(got.length,0);
-  const abort=new AbortController();abort.abort();
-  await assert.rejects(mqttSubscribe('wss://broker.test/mqtt','t/#',abort.signal,t=>got.push(t)));
-  assert.equal(sockets.length,1);
- }finally{(globalThis as any).WebSocket=original;}
-});
-test('MQTT publish and subscribe time out while the socket is CONNECTING', {timeout:1000},async()=>{
- const {mqttPublish,mqttSubscribe}=await import('../extension/src/mqtt');
- const sockets:any[]=[];
- // Opening and closing never dispatch events, as with a stalled TCP/TLS connection.
- class FakeSocket{static OPEN=1;readyState=0;binaryType='';onopen:any;onmessage:any;onclose:any;onerror:any;
-  constructor(public url:string,public proto:string){sockets.push(this);}
-  send(){assert.fail('Socket is still CONNECTING');}
-  close(){this.readyState=3;}
- }
- const original=(globalThis as any).WebSocket;(globalThis as any).WebSocket=FakeSocket;
- try{
-  await assert.rejects(mqttPublish('wss://broker.test/mqtt','t/x','payload',20),/не ответил/);
-  assert.equal(sockets.length,1);assert.equal(sockets[0].readyState,3);
-  await assert.rejects(mqttSubscribe('wss://broker.test/mqtt','t/#',new AbortController().signal,()=>{},20),/не ответил/);
-  assert.equal(sockets.length,2);assert.equal(sockets[1].readyState,3);
- }finally{(globalThis as any).WebSocket=original;}
-});
-test('MQTT subscribe aborts while CONNECTING without waiting for onclose', {timeout:1000},async()=>{
- const {mqttSubscribe}=await import('../extension/src/mqtt');
- const sockets:any[]=[];
- class FakeSocket{static OPEN=1;readyState=0;binaryType='';onopen:any;onmessage:any;onclose:any;onerror:any;
-  constructor(public url:string,public proto:string){sockets.push(this);}
-  send(){assert.fail('Socket is still CONNECTING');}
-  close(){this.readyState=3;}
- }
- const original=(globalThis as any).WebSocket;(globalThis as any).WebSocket=FakeSocket;
- try{
-  const abort=new AbortController();
-  const pending=mqttSubscribe('wss://broker.test/mqtt','t/#',abort.signal,()=>{});
-  assert.equal(sockets.length,1);assert.equal(sockets[0].readyState,0);
-  const rejected=assert.rejects(pending,/Подключение к брокеру MQTT отменено\./);
-  abort.abort();await rejected;
-  assert.equal(sockets[0].readyState,3);
- }finally{(globalThis as any).WebSocket=original;}
+ for(let i=0;i<500;i++)assert.match(newSecret(),/^([A-Z0-9]{4}-){3}[A-Z0-9]{4}$/);
 });
