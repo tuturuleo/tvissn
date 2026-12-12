@@ -235,6 +235,85 @@ test("content adapter selects multiple players, rescans replacement video and ca
   }
 });
 
+const latestCandidates = (reports: any[]) =>
+  reports.filter((r) => r.type === "TVISSN_CANDIDATE").at(-1).candidates;
+// The adapter keeps the shared position, which advances a little with the clock.
+const near = (position: number, expected: number) =>
+  assert.ok(
+    Math.abs(position - expected) < 0.1,
+    `expected about ${expected}s, got ${position}s`,
+  );
+const until = (condition: () => boolean, timeout = 2500) =>
+  new Promise<void>((resolve, reject) => {
+    const deadline = Date.now() + timeout;
+    const poll = () =>
+      condition()
+        ? resolve()
+        : Date.now() > deadline
+          ? reject(new Error("Condition was not met in time"))
+          : setTimeout(poll, 50);
+    poll();
+  });
+
+test("content adapter finds and controls videos inside nested shadow roots", async () => {
+  const adapter = await playbackAdapter();
+  const { window, reports, video, state } = adapter,
+    play = () => Promise.resolve();
+  // VK Video keeps its player in an open shadow root; hosts may be nested.
+  const outer = window.document.createElement("vk-video-player"),
+    inner = window.document.createElement("div"),
+    wide = video(640, play),
+    nested = video(480, play),
+    light = video(320, play);
+  inner.attachShadow({ mode: "open" }).append(nested);
+  outer.attachShadow({ mode: "open" }).append(wide, inner);
+  try {
+    adapter.start();
+    window.document.body.append(outer);
+    adapter.rescan();
+    assert.equal(latestCandidates(reports).length, 3);
+    assert.equal(
+      new Set(latestCandidates(reports).map((c: any) => c.videoKey)).size,
+      3,
+    );
+    for (const [width, v] of [
+      [480, nested],
+      [640, wide],
+    ] as const) {
+      state(
+        latestCandidates(reports).find((c: any) => c.area === width * 200)
+          .videoKey,
+      );
+      near(v.currentTime, 25);
+    }
+    outer.remove();
+    adapter.rescan();
+    assert.equal(latestCandidates(reports).length, 1);
+    state(latestCandidates(reports)[0].videoKey);
+    near(light.currentTime, 25);
+  } finally {
+    await window.happyDOM.close();
+  }
+});
+
+test("content adapter discovers a shadow root attached after the scan on its periodic tick", async () => {
+  const adapter = await playbackAdapter();
+  const { window, reports, video, state } = adapter;
+  // Upgrading a host in place leaves the light DOM untouched, so mutations cannot reveal the player.
+  const host = window.document.createElement("late-player");
+  window.document.body.append(host);
+  try {
+    adapter.start();
+    const v = video(640, () => Promise.resolve());
+    host.attachShadow({ mode: "open" }).append(v);
+    await until(() => latestCandidates(reports).length === 1);
+    state(latestCandidates(reports)[0].videoKey);
+    near(v.currentTime, 25);
+  } finally {
+    await window.happyDOM.close();
+  }
+});
+
 async function playbackAdapter() {
   const compiled = await build({
     entryPoints: ["extension/src/content.ts"],

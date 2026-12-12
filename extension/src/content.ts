@@ -179,17 +179,41 @@ function start() {
     ["canplay", onReady],
     ["volumechange", () => widget?.volumeChanged()],
   ];
-  function findVideo(report = true) {
+  // document queries stop at shadow boundaries, where the VK Video player keeps its video.
+  // Hosts rarely change, so only deep scans walk the tree; mutations re-query the known roots.
+  let playerRoots: ShadowRoot[] = [];
+  function scanShadowRoots() {
+    playerRoots = [];
+    const visit = (root: Document | ShadowRoot) => {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+      for (
+        let el = walker.currentNode as Element | null;
+        el;
+        el = walker.nextNode() as Element | null
+      ) {
+        const shadow = el.shadowRoot;
+        if (!shadow) continue;
+        visit(shadow);
+        if (shadow.querySelector("video")) playerRoots.push(shadow);
+      }
+    };
+    visit(document);
+  }
+  function findVideo(report = true, deep = false) {
     if (!active) return;
+    if (deep) scanShadowRoots();
     // Choose the largest visible HTML5 video; popup can select another frame.
-    const visible = [...document.querySelectorAll("video")].filter((v) => {
-      const style = getComputedStyle(v);
-      return (
-        v.getBoundingClientRect().width > 0 &&
-        style.visibility !== "hidden" &&
-        style.display !== "none"
-      );
-    });
+    const roots: ParentNode[] = [document, ...playerRoots],
+      visible = roots
+        .flatMap((root) => [...root.querySelectorAll<HTMLVideoElement>("video")])
+        .filter((v) => {
+          const style = getComputedStyle(v);
+          return (
+            v.getBoundingClientRect().width > 0 &&
+            style.visibility !== "hidden" &&
+            style.display !== "none"
+          );
+        });
     for (const v of visible)
       if (!videoKeys.has(v)) videoKeys.set(v, String(++counter));
     const found =
@@ -234,12 +258,12 @@ function start() {
     if (sender.id !== chrome.runtime.id) return;
     if (m.type === "TVISSN_RESCAN") {
       chosenVideoKey = null;
-      findVideo();
+      findVideo(true, true);
       return;
     }
     if (m.type === "TVISSN_RESUME") {
       active = true;
-      findVideo();
+      findVideo(true, true);
       return;
     }
     if (m.type === "TVISSN_STOP") {
@@ -302,7 +326,7 @@ function start() {
   });
   setInterval(() => {
     if (!active) return;
-    findVideo();
+    findVideo(true, true);
     if (!video || !primary || !shared || !connected) return;
     const now = Date.now(),
       position = video.currentTime;
@@ -327,5 +351,5 @@ function start() {
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && primary) apply(true);
   });
-  findVideo();
+  findVideo(true, true);
 }
